@@ -1,0 +1,92 @@
+# Roblox Studio -> Blender Hierarchy Exporter
+
+1-click Roblox Studio plugin + Blender 4.0+/5.x add-on that exports vehicles and complex Models from Roblox Studio into Blender **as separate, welded meshes inside their exact original nested Collections** — fixing every limitation of Studio's built-in OBJ export.
+
+---
+
+## Why This Exists
+
+Roblox Studio's default `Export Selection...` (`.obj`) breaks complex models like vehicles:
+- Writes zero `o` (object) headers, so Blender merges the entire car into **1 joined object**.
+- Flattens the entire Explorer hierarchy (`Body`, `Glass`, `Lights -> Brake / Headlights / Indicators`, `Wheels -> FL / FR / RL / RR`).
+- Dumps every part's origin at world `(0, 0, 0)` and leaves vertices unwelded along UV/smoothing seams.
+- Downsamples textures to blurry `32x32`–`64x64` mipmaps, exports disabled `Transparency = 1` decals as extra sliced geometry, and writes broken `.mtl` glow (`Ke 1 1 1`) and `128x2048` plastic strips.
+
+## What This Toolset Does Automatically
+
+- **1-Click Studio Toolbar Button (`Export Selected`)** — select 1 car, Shift-select multiple cars, or select an entire Folder (works straight from `Workspace`, `ServerStorage`, or `ReplicatedStorage`).
+- **Exact 1:1 Nested Blender Collections** — recreates every Roblox `Model`, `Folder`, and nested wheel container (including empty models and UTF-8 / Cyrillic names).
+- **Separate Welded Meshes + Clean Smooth Shading** — every Roblox `BasePart` imports as its own object with coincident seam vertices welded (`0.15 mm`), UVs preserved, zero cyan `sharp_edge` artifacts, and clean `Shade Smooth` (pure 90° boxes stay flat).
+- **True Per-Part Pivots (`CFrame`) & Grounding** — centers each vehicle at `(0, 0, 0)` flush on `Z = 0` facing `+Y` forward (`0.28 m/stud` real-world meters or `1:1` studs), with every object's Origin set to its real Roblox part `CFrame`.
+- **Crisp 700px Official Roblox Textures + Clean PBR Materials** — automatically strips disabled `Transparency = 1` decals (preventing split tires and dark livery blotches), upgrades `TextureID` / visible `Decal` / `SurfaceAppearance` textures to crisp 700px PNGs packed inside the `.blend`, replaces `128x2048` procedural plastic strips with clean Principled BSDF paint/metal/neon/blended glass shaders.
+- **Zero-Friction Auto-Import From Any Save Folder** — detects the saved `.obj` anywhere on Windows via Recent shortcuts + watched folders, waits non-blockingly for large Studio writes (40–100 MB+), imports automatically, saves both `<Name>.blend` and universal multi-object `<Name>_Split.obj` (with `/` collection paths), and cleans up Studio's temporary staging copy when done.
+- **Multi-Car Batch Mode** — select multiple cars (or a Vehicles folder), click **Export Selected** once, save 1 `.obj`, and Blender splits each car into its own centered `<CarName>/<CarName>.blend` + `<CarName>_Split.obj` folder plus an optional combined `Fleet_<N>_Cars.blend`.
+
+---
+
+## Quick Install (Windows — 1 Click)
+
+1. Clone or download this repo, then run:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1
+   ```
+2. **In Blender (4.0+ / 5.x):** `Edit > Preferences > Add-ons` -> search **Roblox Studio Hierarchy Exporter Bridge** -> enable it. *(Or install manually via `Install from Disk...` -> `dist/roblox_studio_bridge.zip`.)*
+3. **In Roblox Studio:** Open or reopen Studio -> go to the **Plugins** tab -> you'll see the **Export to Blender** toolbar (**Export Selected** + **Options**).
+
+### Manual Install (Any OS)
+- **Roblox Studio Plugin:** Copy `studio-plugin/RobloxBlenderExporter.rbxmx` into `%LOCALAPPDATA%\Roblox\Plugins\` (Windows) or `~/Documents/Roblox/Plugins/` (macOS).
+- **Blender Add-on:** In Blender, `Edit > Preferences > Add-ons > Install from Disk...` and select `dist/roblox_studio_bridge.zip`, then enable **Roblox Studio Hierarchy Exporter Bridge**.
+
+---
+
+## Usage
+
+1. Keep **Blender** open (check **3D Viewport Sidebar (`N`) -> Roblox Export** — bridge shows **ONLINE** on `localhost:28847`).
+2. In **Roblox Studio**, select any car/model (or multiple cars / a folder) and click **Plugins -> Export to Blender -> Export Selected**.
+   - Click **Allow** once if Roblox Studio prompts for HTTP access to `http://localhost:28847`.
+3. Choose any save location & filename in Studio's Save dialog and click **Save**.
+4. Wait while Studio finishes writing the `.obj` — **do not manually import**; Blender automatically detects it, builds the full hierarchical `.blend` + `_Split.obj`, frames the viewport, and Studio removes the temporary staging clone automatically.
+
+> **Opening saved files later:** Double-click or `File > Open` the generated **`.blend`** file. If you want to import the **`_Split.obj`** in Blender manually, use `File > Import > Wavefront (.obj)` (set `Collection Separator = /` to recreate nested Collections).
+
+---
+
+## Standalone CLI
+
+You can also run the converter headlessly without the live bridge:
+
+```powershell
+# Pure Python: rewrite any Studio .obj into a multi-object *_Split.obj (no Blender required)
+python cli/convert.py --split-only --obj car.obj --manifest car.rbxexport.json
+
+# Headless Blender: build .blend + _Split.obj
+blender -b --python cli/convert.py -- --obj car.obj
+
+# Headless Blender: batch convert an entire folder of .obj files
+blender -b --python cli/convert.py -- --batch-dir .\my_exports
+```
+
+---
+
+## Repository Structure
+
+```text
+├── install.ps1                                 # 1-click Windows installer
+├── studio-plugin/
+│   ├── RobloxBlenderExporter.rbxmx             # Ready-to-use Studio local plugin
+│   ├── RobloxBlenderExporter.lua               # Plugin Luau source
+│   └── build_rbxmx.py                          # Rebuilds .rbxmx from .lua
+├── blender-addon/
+│   ├── roblox_studio_bridge/
+│   │   ├── __init__.py                         # Blender add-on UI + localhost bridge
+│   │   └── converter.py                        # Hierarchy, pivots, HD textures, welding, batch engine
+│   └── build_addon_zip.py                      # Builds dist/roblox_studio_bridge.zip
+├── dist/
+│   └── roblox_studio_bridge.zip                # Ready-to-install Blender add-on zip
+└── cli/
+    └── convert.py                              # Standalone CLI entry point
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

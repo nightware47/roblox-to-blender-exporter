@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.blend
+*.blend1
+*.obj
+*.mtl
+*.png
+*.jpg
+textures_hd/
+.DS_Store
+Thumbs.db
