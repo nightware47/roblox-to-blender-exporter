@@ -1259,10 +1259,11 @@ def _fix_imported_mtl_material(
 def _weld_and_clean_shading(
     mesh: Any,
     dist: float = 0.00015,
+    use_modifiers: bool = True,
 ) -> Tuple[int, int]:
     """Welds duplicate OBJ seam vertices while keeping UVs intact, clears broken
-    custom split normals and all baked cyan sharp_edge flags, and applies clean
-    Shade Smooth (keeping pure 90-deg primitive boxes flat)."""
+    custom split normals and all baked cyan sharp_edge flags, and sets clean
+    Shade Smooth (letting EdgeSplit + WeightedNormal handle creases cleanly)."""
     import bmesh
 
     if len(mesh.vertices) == 0 or len(mesh.polygons) == 0:
@@ -1282,15 +1283,19 @@ def _weld_and_clean_shading(
     bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=dist)
     bm.normal_update()
 
-    # Pure boxy primitives (all non-coplanar edges >= 75 deg, e.g. license plates / cubes) stay flat;
-    # all curved automotive geometry gets clean Shade Smooth with ZERO baked cyan sharp_edge lines!
-    non_planar_angs = [
-        math.degrees(e.calc_face_angle(0.0))
-        for e in bm.edges
-        if len(e.link_faces) == 2 and math.degrees(e.calc_face_angle(0.0)) > 1.0
-    ]
-    is_pure_box = bool(non_planar_angs) and min(non_planar_angs) >= 75.0
-    use_smooth = not is_pure_box
+    if use_modifiers:
+        # With EdgeSplit + WeightedNormal modifiers on every object, all faces
+        # should be smooth-shaded so EdgeSplit splits crisp creases cleanly and
+        # WeightedNormal biases smooth normals onto large flat panels.
+        use_smooth = True
+    else:
+        non_planar_angs = [
+            math.degrees(e.calc_face_angle(0.0))
+            for e in bm.edges
+            if len(e.link_faces) == 2 and math.degrees(e.calc_face_angle(0.0)) > 1.0
+        ]
+        is_pure_box = bool(non_planar_angs) and min(non_planar_angs) >= 75.0
+        use_smooth = not is_pure_box
 
     for f in bm.faces:
         f.smooth = use_smooth
@@ -1308,8 +1313,39 @@ def _weld_and_clean_shading(
             mesh.attributes.remove(se)
         except Exception:
             pass
+    # Native Blender 4.0 compatibility for WeightedNormal (removed in Blender 4.1+;
+    # guard by bpy.app.version so 3rd-party 4.1+ shims don't inject Smooth by Angle)
+    import bpy
+
+    if use_modifiers and bpy.app.version < (4, 1, 0) and hasattr(mesh, "use_auto_smooth"):
+        try:
+            mesh.use_auto_smooth = True
+        except Exception:
+            pass
     mesh.update()
     return v_before, v_after
+
+
+def _apply_shading_modifiers(obj: Any, edge_split_angle_deg: float = 30.0) -> None:
+    """Adds EdgeSplit (first) + WeightedNormal (second) modifiers to a mesh object."""
+    if obj is None or obj.type != "MESH":
+        return
+
+    angle_rad = math.radians(max(0.0, min(180.0, float(edge_split_angle_deg))))
+
+    es = next((m for m in obj.modifiers if m.type == "EDGE_SPLIT"), None)
+    if es is None:
+        es = obj.modifiers.new(name="EdgeSplit", type="EDGE_SPLIT")
+    es.use_edge_angle = True
+    es.split_angle = angle_rad
+    es.use_edge_sharp = True
+
+    wn = next((m for m in obj.modifiers if m.type == "WEIGHTED_NORMAL"), None)
+    if wn is None:
+        wn = obj.modifiers.new(name="WeightedNormal", type="WEIGHTED_NORMAL")
+    wn.mode = "FACE_AREA"
+    wn.weight = 50
+    wn.keep_sharp = True
 
 
 def _apply_part_pivot(obj: Any, rec: Optional[Dict[str, Any]], scale: float, pivot_mode: str) -> None:
@@ -1442,6 +1478,8 @@ def import_roblox_export_into_scene(
     create_parent_empties: bool = False,
     build_combined_fleet_blend: bool = False,
     world_offset_x: float = 0.0,
+    add_shading_modifiers: bool = True,
+    edge_split_angle_deg: float = 30.0,
 ) -> Dict[str, Any]:
     """Imports a single Roblox model OR a multi-car batch OBJ (`roblox_blender_batch_v2`)."""
     import bpy
@@ -1468,6 +1506,8 @@ def import_roblox_export_into_scene(
             keep_temp_import_obj=keep_temp_import_obj,
             create_parent_empties=create_parent_empties,
             build_combined_fleet_blend=build_combined_fleet_blend,
+            add_shading_modifiers=add_shading_modifiers,
+            edge_split_angle_deg=edge_split_angle_deg,
         )
 
     manifest_index = build_manifest_index(manifest)
@@ -1570,7 +1610,9 @@ def import_roblox_export_into_scene(
         obj.name = part_name
         if obj.data is not None:
             obj.data.name = obj.name
-            _weld_and_clean_shading(obj.data, dist=0.00015)
+            _weld_and_clean_shading(obj.data, dist=0.00015, use_modifiers=add_shading_modifiers)
+        if add_shading_modifiers:
+            _apply_shading_modifiers(obj, edge_split_angle_deg=edge_split_angle_deg)
 
         _apply_part_pivot(obj, rec, scale, effective_pivot)
 
@@ -1689,6 +1731,8 @@ def import_roblox_batch(
     keep_temp_import_obj: bool = False,
     create_parent_empties: bool = False,
     build_combined_fleet_blend: bool = True,
+    add_shading_modifiers: bool = True,
+    edge_split_angle_deg: float = 30.0,
 ) -> Dict[str, Any]:
     """Splits a multi-car batch OBJ into individual per-car folders (.blend + _Split.obj)
     and optionally builds a combined fleet .blend with every car grouped in its exact nested Collections."""
@@ -1729,6 +1773,8 @@ def import_roblox_batch(
             save_blend_path=blend_path,
             write_split_obj_path=None,
             create_parent_empties=create_parent_empties,
+            add_shading_modifiers=add_shading_modifiers,
+            edge_split_angle_deg=edge_split_angle_deg,
         )
         valid_items.append(item)
         total_objects += res["imported_objects"]
@@ -1767,6 +1813,8 @@ def import_roblox_batch(
                 write_split_obj_path=None,
                 create_parent_empties=create_parent_empties,
                 world_offset_x=idx * spacing,
+                add_shading_modifiers=add_shading_modifiers,
+                edge_split_angle_deg=edge_split_angle_deg,
             )
         _frame_3d_viewports([o for o in bpy.data.objects if o.type == "MESH"])
         fleet_name = sanitize_filename(str(batch_manifest.get("batchName") or f"Fleet_{len(valid_items)}_Cars"))
@@ -1799,6 +1847,8 @@ def batch_convert_obj_folder(
     scale_override: Optional[float] = None,
     pivot_mode: Optional[str] = None,
     material_mode: Optional[str] = None,
+    add_shading_modifiers: bool = True,
+    edge_split_angle_deg: float = 30.0,
 ) -> Dict[str, Any]:
     """Converts every .obj in a folder (skipping *_Split.obj / *_Import.obj) into per-car .blend + _Split.obj."""
     folder = os.path.abspath(folder_path)
@@ -1823,6 +1873,8 @@ def batch_convert_obj_folder(
             save_blend_path=os.path.join(car_dir, f"{stem}.blend"),
             write_split_obj_path=os.path.join(car_dir, f"{stem}_Split.obj"),
             out_root_dir=folder,
+            add_shading_modifiers=add_shading_modifiers,
+            edge_split_angle_deg=edge_split_angle_deg,
         )
         reports.append(res)
     return {"ok": True, "folder": folder, "files_converted": len(reports), "results": reports}
@@ -1848,11 +1900,15 @@ def _parse_cli_args() -> argparse.Namespace:
     parser.add_argument("--scale", type=float, default=0.0, help="Scale override (0.28 for meters, 1.0 for studs; 0=auto).")
     parser.add_argument("--pivot", choices=["part_cframe", "bounds_center"], default="", help="Object pivot mode.")
     parser.add_argument("--materials", choices=["clean_pbr", "keep_mtl"], default="", help="Material mode.")
+    parser.add_argument("--no-shading-modifiers", action="store_true", help="Disable adding EdgeSplit + WeightedNormal modifiers to every object.")
+    parser.add_argument("--edge-split-angle", type=float, default=30.0, help="EdgeSplit modifier split angle in degrees (default: 30.0).")
     return parser.parse_args(argv)
 
 
 def main() -> int:
     args = _parse_cli_args()
+    use_mods = not bool(args.no_shading_modifiers)
+    split_deg = float(args.edge_split_angle)
 
     if args.batch_dir:
         res = batch_convert_obj_folder(
@@ -1860,6 +1916,8 @@ def main() -> int:
             scale_override=args.scale if args.scale > 0 else None,
             pivot_mode=args.pivot or None,
             material_mode=args.materials or None,
+            add_shading_modifiers=use_mods,
+            edge_split_angle_deg=split_deg,
         )
         print(json.dumps(res, indent=2))
         return 0
@@ -1903,6 +1961,8 @@ def main() -> int:
         save_blend_path=os.path.abspath(args.blend) if args.blend else f"{base}.blend",
         write_split_obj_path=os.path.abspath(args.split_obj) if args.split_obj else f"{base}_Split.obj",
         out_root_dir=out_root,
+        add_shading_modifiers=use_mods,
+        edge_split_angle_deg=split_deg,
     )
     print(json.dumps(res, indent=2))
     return 0

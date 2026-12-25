@@ -16,7 +16,7 @@ Roblox Studio's default `Export Selection...` (`.obj`) breaks complex models lik
 
 - **1-Click Studio Toolbar Button (`Export Selected`)** — select 1 car, Shift-select multiple cars, or select an entire Folder (works straight from `Workspace`, `ServerStorage`, or `ReplicatedStorage`).
 - **Exact 1:1 Nested Blender Collections** — recreates every Roblox `Model`, `Folder`, and nested wheel container (including empty models and UTF-8 / Cyrillic names).
-- **Separate Welded Meshes + Clean Smooth Shading** — every Roblox `BasePart` imports as its own object with coincident seam vertices welded (`0.15 mm`), UVs preserved, zero cyan `sharp_edge` artifacts, and clean `Shade Smooth` (pure 90° boxes stay flat).
+- **Separate Welded Meshes + Edge Split & Weighted Normals** — every Roblox `BasePart` imports as its own object with coincident seam vertices welded (`0.15 mm`), UVs preserved, zero cyan `sharp_edge` artifacts, clean `Shade Smooth`, and non-destructive **EdgeSplit (`30°`) + WeightedNormal (`FACE_AREA`, `keep_sharp`)** modifiers attached to every mesh object.
 - **True Per-Part Pivots (`CFrame`) & Grounding** — centers each vehicle at `(0, 0, 0)` flush on `Z = 0` facing `+Y` forward (`0.28 m/stud` real-world meters or `1:1` studs), with every object's Origin set to its real Roblox part `CFrame`.
 - **Crisp 700px Official Roblox Textures + Clean PBR Materials** — automatically strips disabled `Transparency = 1` decals (preventing split tires and dark livery blotches), upgrades `TextureID` / visible `Decal` / `SurfaceAppearance` textures to crisp 700px PNGs packed inside the `.blend`, replaces `128x2048` procedural plastic strips with clean Principled BSDF paint/metal/neon/blended glass shaders.
 - **Zero-Friction Auto-Import From Any Save Folder** — detects the saved `.obj` anywhere on Windows via Recent shortcuts + watched folders, waits non-blockingly for large Studio writes (40–100 MB+), imports automatically, saves both `<Name>.blend` and universal multi-object `<Name>_Split.obj` (with `/` collection paths), and cleans up Studio's temporary staging copy when done.
@@ -59,8 +59,8 @@ You can also run the converter headlessly without the live bridge:
 # Pure Python: rewrite any Studio .obj into a multi-object *_Split.obj (no Blender required)
 python cli/convert.py --split-only --obj car.obj --manifest car.rbxexport.json
 
-# Headless Blender: build .blend + _Split.obj
-blender -b --python cli/convert.py -- --obj car.obj
+# Headless Blender: build .blend + _Split.obj (EdgeSplit 30° + WeightedNormal on every object by default)
+blender -b --python cli/convert.py -- --obj car.obj --edge-split-angle 30
 
 # Headless Blender: batch convert an entire folder of .obj files
 blender -b --python cli/convert.py -- --batch-dir .\my_exports

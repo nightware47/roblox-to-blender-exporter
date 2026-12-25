@@ -1,16 +1,17 @@
 bl_info = {
     "name": "Roblox Studio Hierarchy Exporter Bridge",
     "author": "nightware47",
-    "version": (2, 2, 0),
+    "version": (2, 3, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > Roblox Export & File > Import",
-    "description": "Exports & imports Roblox Studio vehicles and models as separate welded meshes inside exact nested Collections, with per-part CFrame pivots, HD 700px textures, clean PBR glass/paint, and multi-car batch support.",
+    "description": "Exports & imports Roblox Studio vehicles and models as separate welded meshes inside exact nested Collections, with Edge Split + Weighted Normal modifiers, per-part CFrame pivots, HD 700px textures, clean PBR glass/paint, and multi-car batch support.",
     "category": "Import-Export",
 }
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib
 import json
+import math
 import os
 import re
 import socket
@@ -20,7 +21,7 @@ import urllib.parse
 from typing import Any, Dict, List, Optional, Tuple
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, IntProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 from bpy_extras.io_utils import ImportHelper
 
 from . import converter as _converter_mod
@@ -267,7 +268,7 @@ class _RobloxBridgeHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "app": "blender",
                     "bridge": "roblox-studio-hierarchy-exporter",
-                    "bridge_version": "2.2.0",
+                    "bridge_version": "2.3.0",
                     "version": bpy.app.version_string,
                     "export_dir": export_dir,
                 },
@@ -433,6 +434,8 @@ def _execute_import_for_file(found_obj: str) -> None:
     clear_scene = bool(props.clear_scene_on_import) if props else True
     create_empties = bool(props.create_parent_empties) if props else False
     build_fleet = bool(props.build_combined_fleet_blend) if props else True
+    use_mods = bool(props.add_shading_modifiers) if props else True
+    split_deg = math.degrees(props.edge_split_angle) if props else 30.0
     save_blend = f"{obj_base}.blend" if (not props or props.auto_save_blend) else None
     write_split = f"{obj_base}_Split.obj" if (not props or props.auto_write_split_obj) else None
 
@@ -450,6 +453,8 @@ def _execute_import_for_file(found_obj: str) -> None:
             out_root_dir=os.path.dirname(found_obj),
             create_parent_empties=create_empties,
             build_combined_fleet_blend=build_fleet,
+            add_shading_modifiers=use_mods,
+            edge_split_angle_deg=split_deg,
         )
         with _STATE.lock:
             _STATE.job_state = "done"
@@ -657,6 +662,19 @@ class RBXBRIDGE_PG_settings(bpy.types.PropertyGroup):
         description="Clear default cube / previous objects before importing a new vehicle",
         default=True,
     )
+    add_shading_modifiers: BoolProperty(
+        name="Edge Split + Weighted Normal",
+        description="Add EdgeSplit (first) and WeightedNormal (second) modifiers to every imported mesh object",
+        default=True,
+    )
+    edge_split_angle: FloatProperty(
+        name="Split Angle",
+        description="EdgeSplit modifier split angle",
+        default=math.radians(30.0),
+        min=0.0,
+        max=math.radians(180.0),
+        subtype="ANGLE",
+    )
 
 
 class RBXBRIDGE_OT_toggle_server(bpy.types.Operator):
@@ -713,6 +731,8 @@ class RBXBRIDGE_OT_import_obj(bpy.types.Operator, ImportHelper):
                 out_root_dir=os.path.dirname(obj_path),
                 create_parent_empties=bool(props.create_parent_empties),
                 build_combined_fleet_blend=bool(props.build_combined_fleet_blend),
+                add_shading_modifiers=bool(props.add_shading_modifiers),
+                edge_split_angle_deg=math.degrees(props.edge_split_angle),
             )
         except Exception as exc:
             self.report({"ERROR"}, f"Roblox import failed: {exc}")
@@ -753,6 +773,8 @@ class RBXBRIDGE_OT_batch_convert_folder(bpy.types.Operator):
                 scale_override=scale_override,
                 pivot_mode=pivot_override,
                 material_mode=mat_override,
+                add_shading_modifiers=bool(props.add_shading_modifiers),
+                edge_split_angle_deg=math.degrees(props.edge_split_angle),
             )
         except Exception as exc:
             self.report({"ERROR"}, f"Batch folder convert failed: {exc}")
@@ -842,6 +864,9 @@ class RBXBRIDGE_PT_panel(bpy.types.Panel):
         sbox.prop(props, "auto_save_blend")
         sbox.prop(props, "auto_write_split_obj")
         sbox.prop(props, "clear_scene_on_import")
+        sbox.prop(props, "add_shading_modifiers")
+        if props.add_shading_modifiers:
+            sbox.prop(props, "edge_split_angle")
 
         abox = layout.box()
         abox.label(text="Actions", icon="IMPORT")
