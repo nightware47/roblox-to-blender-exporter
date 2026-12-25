@@ -1,10 +1,10 @@
 bl_info = {
     "name": "Roblox Studio Hierarchy Exporter Bridge",
     "author": "nightware47",
-    "version": (2, 3, 0),
+    "version": (2, 4, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > Roblox Export & File > Import",
-    "description": "Exports & imports Roblox Studio vehicles and models as separate welded meshes inside exact nested Collections, with Edge Split + Weighted Normal modifiers, per-part CFrame pivots, HD 700px textures, clean PBR glass/paint, and multi-car batch support.",
+    "description": "Exports & imports Roblox Studio vehicles and models as separate welded meshes inside exact nested Collections, with Edge Split + Weighted Normal modifiers, per-part CFrame pivots, HD 700px textures, clean PBR glass/paint, smart .obj -> .blend opening, and multi-car batch support.",
     "category": "Import-Export",
 }
 
@@ -130,6 +130,7 @@ class _BridgeState:
         self.last_poll: float = 0.0
         self.last_blend_path: str = ""
         self.last_split_obj_path: str = ""
+        self.last_obj_path: str = ""
         self.last_import_dir: str = DEFAULT_EXPORT_DIR
         self.lock = threading.Lock()
 
@@ -268,7 +269,7 @@ class _RobloxBridgeHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "app": "blender",
                     "bridge": "roblox-studio-hierarchy-exporter",
-                    "bridge_version": "2.3.0",
+                    "bridge_version": "2.4.0",
                     "version": bpy.app.version_string,
                     "export_dir": export_dir,
                 },
@@ -278,18 +279,27 @@ class _RobloxBridgeHandler(BaseHTTPRequestHandler):
         if route == "/status":
             qs = urllib.parse.parse_qs(parsed.query)
             req_job = (qs.get("job") or [""])[0]
+            active_blend = ""
+            try:
+                active_blend = bpy.data.filepath or ""
+            except Exception:
+                active_blend = ""
             with _STATE.lock:
                 matches = (not req_job) or (req_job == _STATE.job_id)
                 self._send_json(
                     200,
                     {
                         "ok": True,
+                        "pid": os.getpid(),
                         "job_id": _STATE.job_id,
                         "matches": matches,
                         "state": _STATE.job_state if matches else "superseded",
                         "status": _STATE.last_status,
                         "detail": _STATE.last_detail,
                         "blend_path": _STATE.last_blend_path,
+                        "active_blend_path": active_blend,
+                        "detected_obj_path": _STATE.detected_obj_path or "",
+                        "last_obj_path": _STATE.last_obj_path or "",
                     },
                 )
             return
@@ -412,6 +422,7 @@ def _execute_import_for_file(found_obj: str) -> None:
         manifest = _STATE.staged_manifest
         manifest_path = _STATE.staged_manifest_path
         _STATE.job_state = "importing"
+        _STATE.last_obj_path = os.path.abspath(found_obj)
         _STATE.last_status = f"Importing {os.path.basename(found_obj)}..."
         _STATE.last_detail = "Welding meshes, downloading HD textures & building Collections..."
     _tag_redraw_view3d()
@@ -827,6 +838,93 @@ class RBXBRIDGE_OT_open_export_dir(bpy.types.Operator):
         return {"FINISHED"}
 
 
+def _schedule_open_or_import_obj(obj_path: str, timeout_s: float = 180.0) -> None:
+    """Opens the matching .blend once it finishes being created (or converts & opens if none exists)."""
+    abs_obj = os.path.abspath(obj_path)
+    started = time.time()
+
+    def _tick() -> Optional[float]:
+        conv = _load_converter_module()
+        with _STATE.lock:
+            state = _STATE.job_state
+            busy_with_export = state in ("staged", "writing", "importing")
+            bridge_blend = _STATE.last_blend_path
+
+        # If the bridge is currently building the .blend, wait cleanly until it finishes
+        if busy_with_export and (time.time() - started) < timeout_s:
+            return 0.5
+
+        match = conv.find_matching_blend_for_obj(abs_obj)
+        if not match and bridge_blend and conv.is_valid_blend_file(bridge_blend):
+            if os.path.normcase(os.path.dirname(bridge_blend)) == os.path.normcase(os.path.dirname(abs_obj)):
+                match = bridge_blend
+
+        if match and conv.is_valid_blend_file(match):
+            if os.path.normcase(os.path.abspath(bpy.data.filepath or "")) != os.path.normcase(os.path.abspath(match)):
+                bpy.ops.wm.open_mainfile(filepath=match)
+            return None
+
+        # Check if a .blend@ temp write is still in progress
+        stem = re.sub(r"(_Split|_Import)$", "", os.path.splitext(os.path.basename(abs_obj))[0], flags=re.IGNORECASE)
+        pending_lock = os.path.join(os.path.dirname(abs_obj), f"{stem}.blend@")
+        if os.path.exists(pending_lock) and (time.time() - started) < timeout_s:
+            return 0.5
+
+        # No .blend exists yet -> convert Roblox OBJ (or standard import for non-Roblox OBJ)
+        if conv.is_roblox_obj_file(abs_obj):
+            _execute_import_for_file(abs_obj)
+        else:
+            bpy.ops.wm.obj_import(filepath=abs_obj)
+        return None
+
+    bpy.app.timers.register(_tick, first_interval=0.1)
+
+
+class RBXBRIDGE_OT_open_or_import_obj(bpy.types.Operator):
+    bl_idname = "rbx_bridge.open_or_import_obj"
+    bl_label = "Open Matching .blend / Import Roblox OBJ"
+    bl_options = {"REGISTER", "UNDO"}
+
+    filepath: StringProperty(subtype="FILE_PATH", options={"SKIP_SAVE"})
+
+    def invoke(self, context, event):
+        if self.filepath:
+            return self.execute(context)
+        return {"CANCELLED"}
+
+    def execute(self, context):
+        if not self.filepath or not os.path.isfile(self.filepath):
+            return {"CANCELLED"}
+        _schedule_open_or_import_obj(self.filepath)
+        self.report({"INFO"}, f"Opening / converting {os.path.basename(self.filepath)}...")
+        return {"FINISHED"}
+
+
+@bpy.app.handlers.persistent
+def _on_load_post_fail(filepath: str = "", *_args: Any) -> None:
+    """Auto-recovers if a user tries File -> Open on a .obj by opening its .blend once ready."""
+    try:
+        if isinstance(filepath, str) and filepath.lower().endswith(".obj") and os.path.isfile(filepath):
+            _schedule_open_or_import_obj(filepath)
+    except Exception:
+        pass
+
+
+_FILE_HANDLERS: Tuple[Any, ...] = ()
+if hasattr(bpy.types, "FileHandler"):
+    class RBXBRIDGE_FH_obj(bpy.types.FileHandler):
+        bl_idname = "RBXBRIDGE_FH_obj"
+        bl_label = "Roblox Exporter: Open .blend / Import OBJ"
+        bl_import_operator = "rbx_bridge.open_or_import_obj"
+        bl_file_extensions = ".obj"
+
+        @classmethod
+        def poll_drop(cls, context):
+            return context.area is not None and context.area.type == "VIEW_3D"
+
+    _FILE_HANDLERS = (RBXBRIDGE_FH_obj,)
+
+
 class RBXBRIDGE_PT_panel(bpy.types.Panel):
     bl_label = "Roblox Studio Exporter"
     bl_idname = "RBXBRIDGE_PT_panel"
@@ -889,8 +987,9 @@ _CLASSES = (
     RBXBRIDGE_OT_batch_convert_folder,
     RBXBRIDGE_OT_split_obj_only,
     RBXBRIDGE_OT_open_export_dir,
+    RBXBRIDGE_OT_open_or_import_obj,
     RBXBRIDGE_PT_panel,
-)
+) + _FILE_HANDLERS
 
 
 def register():
@@ -898,6 +997,8 @@ def register():
         bpy.utils.register_class(cls)
     bpy.types.Scene.rbx_bridge = bpy.props.PointerProperty(type=RBXBRIDGE_PG_settings)
     bpy.types.TOPBAR_MT_file_import.append(_menu_func_import)
+    if _on_load_post_fail not in bpy.app.handlers.load_post_fail:
+        bpy.app.handlers.load_post_fail.append(_on_load_post_fail)
     os.makedirs(DEFAULT_EXPORT_DIR, exist_ok=True)
     start_bridge_server(DEFAULT_PORT)
 
@@ -906,6 +1007,11 @@ def unregister():
     stop_bridge_server()
     try:
         bpy.types.TOPBAR_MT_file_import.remove(_menu_func_import)
+    except Exception:
+        pass
+    try:
+        while _on_load_post_fail in bpy.app.handlers.load_post_fail:
+            bpy.app.handlers.load_post_fail.remove(_on_load_post_fail)
     except Exception:
         pass
     if hasattr(bpy.types.Scene, "rbx_bridge"):

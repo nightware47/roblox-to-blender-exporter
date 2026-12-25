@@ -262,6 +262,105 @@ def find_sidecar_manifest(obj_path: str) -> Optional[str]:
     return None
 
 
+def is_valid_blend_file(blend_path: str) -> bool:
+    """Returns True if blend_path exists, is not mid-save (.blend@), and has a valid Blender header."""
+    if not blend_path or not os.path.isfile(blend_path):
+        return False
+    if os.path.exists(blend_path + "@"):
+        return False
+    try:
+        if os.path.getsize(blend_path) < 512:
+            return False
+        with open(blend_path, "rb") as fh:
+            hdr = fh.read(16)
+    except OSError:
+        return False
+    return hdr.startswith(b"BLENDER") or hdr.startswith(b"\x1f\x8b") or hdr.startswith(b"\x28\xb5\x2f\xfd")
+
+
+def is_roblox_obj_file(obj_path: str) -> bool:
+    """Detects whether an .obj file came from Roblox Studio (or has a Roblox exporter manifest)."""
+    if not obj_path or not os.path.isfile(obj_path):
+        return False
+    if find_sidecar_manifest(obj_path):
+        return True
+    try:
+        with open(obj_path, "r", encoding="utf-8", errors="ignore") as fh:
+            for _ in range(120):
+                line = fh.readline()
+                if not line:
+                    break
+                low = line.lower()
+                if "roblox" in low or "rxp" in low and (low.startswith("g ") or low.startswith("o ")):
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def find_matching_blend_for_obj(obj_path: str) -> Optional[str]:
+    """Finds the companion .blend file generated for obj_path (handles *_Split.obj, batch folders,
+    manifest rootName, and single-car folder exports)."""
+    if not obj_path:
+        return None
+    abs_obj = os.path.abspath(obj_path)
+    parent = os.path.dirname(abs_obj)
+    stem = os.path.splitext(os.path.basename(abs_obj))[0]
+    clean_stem = re.sub(r"(_Split|_Import)$", "", stem, flags=re.IGNORECASE)
+
+    candidates: List[str] = [
+        os.path.join(parent, f"{clean_stem}.blend"),
+        os.path.join(parent, f"{stem}.blend"),
+        os.path.join(parent, clean_stem, f"{clean_stem}.blend"),
+    ]
+
+    sidecar = find_sidecar_manifest(abs_obj) or find_sidecar_manifest(os.path.join(parent, f"{clean_stem}.obj"))
+    if sidecar:
+        mf = load_manifest(sidecar)
+        if isinstance(mf, dict):
+            if is_batch_manifest(mf):
+                bname = sanitize_filename(str(mf.get("batchName") or f"Fleet_{len(mf.get('cars') or [])}_Cars"))
+                candidates.append(os.path.join(parent, f"{bname}.blend"))
+                for car in mf.get("cars") or []:
+                    cslug = sanitize_filename(str(car.get("rootName") or ""))
+                    if cslug:
+                        candidates.append(os.path.join(parent, cslug, f"{cslug}.blend"))
+            else:
+                rname = sanitize_filename(str(mf.get("rootName") or ""))
+                if rname:
+                    candidates.append(os.path.join(parent, f"{rname}.blend"))
+                    candidates.append(os.path.join(parent, rname, f"{rname}.blend"))
+
+    seen: Set[str] = set()
+    for cand in candidates:
+        norm = os.path.normcase(os.path.abspath(cand))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        if is_valid_blend_file(cand):
+            return os.path.abspath(cand)
+
+    # Fallback: if this is a Roblox OBJ inside a dedicated folder containing exactly 1 valid .blend
+    # created at or after the OBJ (e.g. ca.obj + Toyota_Camry_2.5_FSB.blend), return it!
+    if os.path.isdir(parent) and is_roblox_obj_file(abs_obj):
+        try:
+            obj_mtime = os.path.getmtime(abs_obj)
+            blends = [
+                os.path.join(parent, name)
+                for name in os.listdir(parent)
+                if name.lower().endswith(".blend")
+            ]
+            valid_blends = [
+                b for b in blends
+                if is_valid_blend_file(b) and os.path.getmtime(b) >= obj_mtime - 15.0
+            ]
+            if len(valid_blends) == 1:
+                return os.path.abspath(valid_blends[0])
+        except OSError:
+            pass
+    return None
+
+
 def build_manifest_index(manifest: Optional[Dict[str, Any]]) -> Dict[int, Dict[str, Any]]:
     index: Dict[int, Dict[str, Any]] = {}
     if not manifest:
@@ -1698,7 +1797,9 @@ def import_roblox_export_into_scene(
 
     if save_blend_path:
         os.makedirs(os.path.dirname(os.path.abspath(save_blend_path)), exist_ok=True)
-        save_as_copy = bool(bpy.data.filepath) and (
+        # If clear_scene replaced the active scene, bind bpy.data.filepath to the new .blend
+        # (copy=False) so Ctrl+S saves this vehicle instead of clobbering any prior .blend.
+        save_as_copy = (not clear_scene) and bool(bpy.data.filepath) and (
             os.path.normcase(os.path.abspath(bpy.data.filepath))
             != os.path.normcase(os.path.abspath(save_blend_path))
         )

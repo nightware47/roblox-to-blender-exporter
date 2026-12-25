@@ -20,6 +20,7 @@ Roblox Studio's default `Export Selection...` (`.obj`) breaks complex models lik
 - **True Per-Part Pivots (`CFrame`) & Grounding** — centers each vehicle at `(0, 0, 0)` flush on `Z = 0` facing `+Y` forward (`0.28 m/stud` real-world meters or `1:1` studs), with every object's Origin set to its real Roblox part `CFrame`.
 - **Crisp 700px Official Roblox Textures + Clean PBR Materials** — automatically strips disabled `Transparency = 1` decals (preventing split tires and dark livery blotches), upgrades `TextureID` / visible `Decal` / `SurfaceAppearance` textures to crisp 700px PNGs packed inside the `.blend`, replaces `128x2048` procedural plastic strips with clean Principled BSDF paint/metal/neon/blended glass shaders.
 - **Zero-Friction Auto-Import From Any Save Folder** — detects the saved `.obj` anywhere on Windows via Recent shortcuts + watched folders, waits non-blockingly for large Studio writes (40–100 MB+), imports automatically, saves both `<Name>.blend` and universal multi-object `<Name>_Split.obj` (with `/` collection paths), and cleans up Studio's temporary staging copy when done.
+- **Smart `.obj` Click / Drag-and-Drop Opener (Zero "Not a valid Blender file" Error)** — clicking/double-clicking an exported `.obj` in Windows Explorer (or dragging it onto Blender's 3D Viewport / trying `File > Open`) waits automatically if the `.blend` is still being created and opens the matching `.blend` cleanly (or converts & opens it if no `.blend` exists yet).
 - **Multi-Car Batch Mode** — select multiple cars (or a Vehicles folder), click **Export Selected** once, save 1 `.obj`, and Blender splits each car into its own centered `<CarName>/<CarName>.blend` + `<CarName>_Split.obj` folder plus an optional combined `Fleet_<N>_Cars.blend`.
 
 ---
@@ -47,7 +48,7 @@ Roblox Studio's default `Export Selection...` (`.obj`) breaks complex models lik
 3. Choose any save location & filename in Studio's Save dialog and click **Save**.
 4. Wait while Studio finishes writing the `.obj` — **do not manually import**; Blender automatically detects it, builds the full hierarchical `.blend` + `_Split.obj`, frames the viewport, and Studio removes the temporary staging clone automatically.
 
-> **Opening saved files later:** Double-click or `File > Open` the generated **`.blend`** file. If you want to import the **`_Split.obj`** in Blender manually, use `File > Import > Wavefront (.obj)` (set `Collection Separator = /` to recreate nested Collections).
+> **Opening saved files later:** Double-click the generated **`.blend`** file — or double-click the **`.obj`** file directly! With `install.ps1` installed (and the Blender add-on enabled), clicking a `.obj` automatically waits for its `.blend` to finish creating (if still converting) and opens the `.blend` cleanly with zero `"not a valid Blender file"` error. *(Pass `-SkipObjAssociation` to `install.ps1` if you prefer not to register the Windows `.obj` handler.)*
 
 ---
 
@@ -71,16 +72,21 @@ blender -b --python cli/convert.py -- --batch-dir .\my_exports
 ## Repository Structure
 
 ```text
-├── install.ps1                                 # 1-click Windows installer
+├── install.ps1                                 # 1-click Windows installer (plugin + add-on + smart .obj opener)
 ├── studio-plugin/
 │   ├── RobloxBlenderExporter.rbxmx             # Ready-to-use Studio local plugin
 │   ├── RobloxBlenderExporter.lua               # Plugin Luau source
 │   └── build_rbxmx.py                          # Rebuilds .rbxmx from .lua
 ├── blender-addon/
 │   ├── roblox_studio_bridge/
-│   │   ├── __init__.py                         # Blender add-on UI + localhost bridge
-│   │   └── converter.py                        # Hierarchy, pivots, HD textures, welding, batch engine
+│   │   ├── __init__.py                         # Blender add-on UI, localhost bridge, FileHandler & load_post_fail recovery
+│   │   └── converter.py                        # Hierarchy, pivots, HD textures, welding, EdgeSplit+WeightedNormal, batch engine
 │   └── build_addon_zip.py                      # Builds dist/roblox_studio_bridge.zip
+├── windows-opener/
+│   ├── RobloxObjOpener.cs                      # Native zero-console WinExe launcher (compiled by install.ps1 via built-in csc.exe)
+│   ├── open_obj_in_blender.vbs                 # Fallback silent VBS launcher
+│   ├── open_obj_in_blender.py                  # Waits for .blend creation, focuses/opens .blend or launches startup importer
+│   └── blender_startup_open_obj.py             # Blender startup fallback importer for raw .obj files
 ├── dist/
 │   └── roblox_studio_bridge.zip                # Ready-to-install Blender add-on zip
 └── cli/
