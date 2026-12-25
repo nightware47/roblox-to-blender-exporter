@@ -27,16 +27,24 @@ Roblox Studio's default `Export Selection...` (`.obj`) breaks complex models lik
 
 ## Quick Install (Windows — 1 Click)
 
-1. Clone or download this repo, then run:
+1. Download or clone this repo and **double-click `Install.bat`** (or run PowerShell):
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\install.ps1
    ```
+   This automatically installs all three components in the right per-user folders (no admin required):
+   - **Roblox Studio plugin** -> `%LOCALAPPDATA%\Roblox\Plugins\RobloxBlenderExporter.rbxmx`
+   - **Blender 4.x / 5.x add-on** -> `%APPDATA%\Blender Foundation\Blender\<ver>\scripts\addons\roblox_studio_bridge\`
+   - **Windows Smart `.obj` Opener** -> `%LOCALAPPDATA%\RobloxBlenderExporter\RobloxObjOpener.exe` (compiled automatically via Windows's built-in `.NET` compiler and registered under `HKCU` + right-click Explorer menu; pass `-SkipObjAssociation` to `install.ps1` to skip)
 2. **In Blender (4.0+ / 5.x):** `Edit > Preferences > Add-ons` -> search **Roblox Studio Hierarchy Exporter Bridge** -> enable it. *(Or install manually via `Install from Disk...` -> `dist/roblox_studio_bridge.zip`.)*
 3. **In Roblox Studio:** Open or reopen Studio -> go to the **Plugins** tab -> you'll see the **Export to Blender** toolbar (**Export Selected** + **Options**).
+4. **Windows 10/11 Smart `.obj` Double-Click (1-time, if `.obj` was already pinned to another app):**
+   - If your PC already pinned `.obj` to raw `blender.exe` or 3D Viewer, the installer will let you know. Do this **once**:
+     **Right-click any `.obj` -> Open with -> Choose another app -> `Blender (Roblox Smart OBJ Opener)` -> Always**.
+   - *(On fresh PCs without an existing `.obj` override, double-clicking `.obj` works automatically; you also get a right-click **`Open in Blender (.blend / Roblox Hierarchy)`** menu item immediately.)*
 
 ### Manual Install (Any OS)
 - **Roblox Studio Plugin:** Copy `studio-plugin/RobloxBlenderExporter.rbxmx` into `%LOCALAPPDATA%\Roblox\Plugins\` (Windows) or `~/Documents/Roblox/Plugins/` (macOS).
-- **Blender Add-on:** In Blender, `Edit > Preferences > Add-ons > Install from Disk...` and select `dist/roblox_studio_bridge.zip`, then enable **Roblox Studio Hierarchy Exporter Bridge**.
+- **Blender Add-on:** In Blender, `Edit > Preferences > Add-ons > Install from Disk...` and select `dist/roblox_studio_bridge.zip`, then enable **Roblox Studio Hierarchy Exporter Bridge**. *(Includes built-in `.obj` drag-and-drop and `File > Open` auto-recovery on all operating systems.)*
 
 ---
 
@@ -72,6 +80,7 @@ blender -b --python cli/convert.py -- --batch-dir .\my_exports
 ## Repository Structure
 
 ```text
+├── Install.bat                                 # Double-click Windows installer launcher
 ├── install.ps1                                 # 1-click Windows installer (plugin + add-on + smart .obj opener)
 ├── studio-plugin/
 │   ├── RobloxBlenderExporter.rbxmx             # Ready-to-use Studio local plugin

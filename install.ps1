@@ -55,7 +55,7 @@ if ($InstalledCount -eq 0) {
 }
 
 # 3. Install silent Windows Smart .obj Opener (per-user HKCU — no admin required)
-$PinnedRawBlender = $false
+$PinnedOtherApp = $null
 if (-not $SkipObjAssociation) {
     $OpenerDstDir = Join-Path $env:LOCALAPPDATA "RobloxBlenderExporter"
     New-Item -ItemType Directory -Force -Path $OpenerDstDir | Out-Null
@@ -160,15 +160,15 @@ if (-not $SkipObjAssociation) {
     }
     Set-ItemProperty -Path $CtxCmdKey -Name "(default)" -Value $OpenCmd
 
-    # Check if Windows 11 UserChoiceLatest currently pins .obj directly to raw blender.exe
+    # Check if Windows 10/11 UserChoice / UserChoiceLatest currently pins .obj to another app
     $UclKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.obj\UserChoiceLatest\ProgId"
     $UcKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.obj\UserChoice"
     $CurProgId = (Get-ItemProperty -Path $UclKey -ErrorAction SilentlyContinue).ProgId
     if (-not $CurProgId) {
         $CurProgId = (Get-ItemProperty -Path $UcKey -ErrorAction SilentlyContinue).ProgId
     }
-    if ($CurProgId -and ($CurProgId -like "*blender.exe*")) {
-        $PinnedRawBlender = $true
+    if ($CurProgId -and ($CurProgId -ne "RobloxBlenderObjOpener") -and ($CurProgId -ne "Applications\RobloxObjOpener.exe")) {
+        $PinnedOtherApp = $CurProgId
     }
 
     # Notify Windows Shell immediately (no reboot needed)
@@ -188,10 +188,11 @@ Write-Host "Next steps:" -ForegroundColor Cyan
 Write-Host "  1. Open Blender -> Edit > Preferences > Add-ons -> enable 'Roblox Studio Hierarchy Exporter Bridge'."
 Write-Host "  2. Open/reopen Roblox Studio -> Plugins tab -> 'Export to Blender' -> click 'Export Selected'."
 Write-Host "  3. Click Allow once if Studio prompts for http://localhost:28847."
-if ($PinnedRawBlender) {
-    Write-Host "  4. [1-Time Windows 11 Step] Your PC currently pins .obj to raw blender.exe." -ForegroundColor Yellow
+if ($PinnedOtherApp) {
+    Write-Host "  4. [1-Time Windows Step] Windows currently pins .obj to '$PinnedOtherApp'." -ForegroundColor Yellow
+    Write-Host "     To open .obj -> .blend on double-click, do this ONCE:" -ForegroundColor Yellow
     Write-Host "     Right-click any .obj -> Open with -> Choose another app -> 'Blender (Roblox Smart OBJ Opener)' -> Always." -ForegroundColor Yellow
-    Write-Host "     (Or use the new right-click 'Open in Blender (.blend / Roblox Hierarchy)' menu item immediately!)" -ForegroundColor Yellow
+    Write-Host "     (You can also right-click any .obj -> 'Open in Blender (.blend / Roblox Hierarchy)' right away.)" -ForegroundColor Yellow
 } else {
-    Write-Host "  4. Clicking any exported .obj in Explorer now waits for / opens its matching .blend automatically!"
+    Write-Host "  4. Double-clicking any exported .obj in Explorer now waits for / opens its matching .blend automatically!"
 }
