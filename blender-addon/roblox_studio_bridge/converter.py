@@ -1345,7 +1345,8 @@ def _apply_shading_modifiers(obj: Any, edge_split_angle_deg: float = 30.0) -> No
         wn = obj.modifiers.new(name="WeightedNormal", type="WEIGHTED_NORMAL")
     wn.mode = "FACE_AREA"
     wn.weight = 50
-    wn.keep_sharp = True
+    wn.thresh = 0.01
+    wn.keep_sharp = False
 
 
 def _apply_part_pivot(obj: Any, rec: Optional[Dict[str, Any]], scale: float, pivot_mode: str) -> None:
