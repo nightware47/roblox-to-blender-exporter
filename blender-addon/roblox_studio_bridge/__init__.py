@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Roblox Studio Hierarchy Exporter Bridge",
     "author": "nightware47",
-    "version": (2, 4, 0),
+    "version": (2, 5, 0),
     "blender": (4, 0, 0),
     "location": "View3D > Sidebar (N) > Roblox Export & File > Import",
     "description": "Exports & imports Roblox Studio vehicles and models as separate welded meshes inside exact nested Collections, with Edge Split + Weighted Normal modifiers, per-part CFrame pivots, HD 700px textures, clean PBR glass/paint, smart .obj -> .blend opening, and multi-car batch support.",
@@ -269,7 +269,7 @@ class _RobloxBridgeHandler(BaseHTTPRequestHandler):
                     "ok": True,
                     "app": "blender",
                     "bridge": "roblox-studio-hierarchy-exporter",
-                    "bridge_version": "2.4.0",
+                    "bridge_version": "2.5.0",
                     "version": bpy.app.version_string,
                     "export_dir": export_dir,
                 },

@@ -54,6 +54,18 @@ def _run_import() -> None:
         conv._clear_current_scene_data()
         bpy.ops.wm.obj_import(filepath=obj_path)
         conv._frame_3d_viewports([o for o in bpy.data.objects if o.type == "MESH"])
+
+    # Switch 3D viewports to Material Preview so colors, textures, glass, and lightbars display immediately
+    if bpy.context.window_manager is not None:
+        for win in bpy.context.window_manager.windows:
+            for area in win.screen.areas:
+                if area.type == "VIEW_3D":
+                    for sp in area.spaces:
+                        if sp.type == "VIEW_3D":
+                            try:
+                                sp.shading.type = "MATERIAL"
+                            except Exception:
+                                pass
     return None
 
 

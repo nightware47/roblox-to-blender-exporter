@@ -151,21 +151,83 @@ def fetch_highres_roblox_textures(
     return resolved
 
 
-def parse_mtl_zero_alpha_materials(obj_path: str) -> Set[str]:
-    """Finds materials written with `d 0` in Studio's .mtl (disabled Transparency=1 decals)."""
+def parse_mtl_materials(obj_path: str) -> Dict[str, Dict[str, Any]]:
+    """Parses all `newmtl` blocks from the OBJ's sibling/referenced .mtl file.
+    Roblox Studio writes exact linear RGB `Kd`, specular `Ks`, opacity `d`, and map paths."""
+    src_dir = os.path.dirname(os.path.abspath(obj_path))
     mtl_path = os.path.splitext(obj_path)[0] + ".mtl"
+    if not os.path.isfile(mtl_path) and os.path.isfile(obj_path):
+        try:
+            with open(obj_path, "r", encoding="utf-8", errors="ignore") as fh:
+                for _ in range(40):
+                    ln = fh.readline()
+                    if not ln:
+                        break
+                    if ln.startswith("mtllib "):
+                        cand = os.path.join(src_dir, ln[7:].strip())
+                        if os.path.isfile(cand):
+                            mtl_path = cand
+                        break
+        except OSError:
+            pass
     if not os.path.isfile(mtl_path):
-        return set()
-    zero_d: Set[str] = set()
-    cur = ""
+        return {}
+
+    def _parse_rgb(vals: str) -> Tuple[float, float, float]:
+        parts = vals.split()
+        if len(parts) >= 3:
+            try:
+                return (float(parts[0]), float(parts[1]), float(parts[2]))
+            except ValueError:
+                pass
+        return (1.0, 1.0, 1.0)
+
+    mtls: Dict[str, Dict[str, Any]] = {}
+    cur_name = ""
+    cur: Optional[Dict[str, Any]] = None
     with open(mtl_path, "r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             s = line.strip()
+            if not s or s.startswith("#"):
+                continue
             if s.startswith("newmtl "):
-                cur = s[7:].strip()
-            elif cur and s in ("d 0", "d 0.0", "d 0.00"):
-                zero_d.add(cur)
-    return zero_d
+                cur_name = s[7:].strip()
+                cur = {
+                    "name": cur_name,
+                    "kd": None,
+                    "ks": None,
+                    "ke": None,
+                    "d": 1.0,
+                    "map_kd": "",
+                    "map_bump": "",
+                    "map_ks": "",
+                }
+                mtls[cur_name] = cur
+            elif cur is not None:
+                if s.startswith("Kd "):
+                    cur["kd"] = _parse_rgb(s[3:])
+                elif s.startswith("Ks "):
+                    cur["ks"] = _parse_rgb(s[3:])
+                elif s.startswith("Ke "):
+                    cur["ke"] = _parse_rgb(s[3:])
+                elif s.startswith("d "):
+                    try:
+                        cur["d"] = float(s.split()[1])
+                    except (IndexError, ValueError):
+                        pass
+                elif s.startswith("map_Kd "):
+                    cur["map_kd"] = s[7:].strip()
+                elif s.startswith("map_Bump ") or s.startswith("bump "):
+                    cur["map_bump"] = s.split(None, 1)[1].strip()
+                elif s.startswith("map_Ks "):
+                    cur["map_ks"] = s[7:].strip()
+    return mtls
+
+
+def parse_mtl_zero_alpha_materials(obj_path: str) -> Set[str]:
+    """Finds materials written with `d 0` in Studio's .mtl (disabled Transparency=1 decals)."""
+    mtls = parse_mtl_materials(obj_path)
+    return {name for name, info in mtls.items() if float(info.get("d", 1.0)) <= 0.001}
 
 _CYRILLIC_MAP = {
     "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
@@ -422,6 +484,23 @@ def resolve_group_metadata(
     return [fallback_root], clean_part or "Part", None
 
 
+def _png_file_is_plastic_strip(png_path: str) -> bool:
+    """Fast 24-byte PNG header check for Roblox Studio's 128x2048 / 256x4096 procedural plastic strip."""
+    if not png_path or not os.path.isfile(png_path):
+        return False
+    try:
+        import struct
+
+        with open(png_path, "rb") as fh:
+            hdr = fh.read(24)
+        if len(hdr) == 24 and hdr[:8] == b"\x89PNG\r\n\x1a\n":
+            w, h = struct.unpack(">II", hdr[16:24])
+            return (w == 128 and h == 2048) or (w == 256 and h == 4096)
+    except OSError:
+        pass
+    return False
+
+
 def rewrite_fixed_mtl(
     src_mtl_path: str,
     dst_mtl_path: str,
@@ -429,7 +508,8 @@ def rewrite_fixed_mtl(
     opaque_mtl_names: Optional[Set[str]] = None,
     allowed_mtl_names: Optional[Set[str]] = None,
 ) -> bool:
-    """Cleans Roblox Studio's .mtl file (removes 'Material Color', fixes Ke 1 1 1, filters per-car if given)."""
+    """Cleans Roblox Studio's .mtl file (removes 'Material Color', strips 128x2048 plastic strips
+    so Kd colors show accurately, fixes Ke 1 1 1, filters per-car if given)."""
     if not os.path.isfile(src_mtl_path):
         return False
 
@@ -443,6 +523,7 @@ def rewrite_fixed_mtl(
     out_lines: List[str] = []
     cur_mtl = ""
     keep_block = True
+    strip_cache: Dict[str, bool] = {}
 
     with open(src_mtl_path, "r", encoding="utf-8", errors="replace") as fh:
         for raw_line in fh:
@@ -464,7 +545,7 @@ def rewrite_fixed_mtl(
             if stripped.startswith("map_d ") and cur_mtl in opaque_set:
                 continue
 
-            if not same_dir and (
+            if (
                 stripped.startswith("map_Kd ")
                 or stripped.startswith("map_Ka ")
                 or stripped.startswith("map_Bump ")
@@ -474,11 +555,19 @@ def rewrite_fixed_mtl(
                 if len(parts) == 2:
                     tex_rel = parts[1].strip()
                     src_tex = os.path.join(src_dir, tex_rel)
-                    dst_tex = os.path.join(dst_dir, os.path.basename(tex_rel))
-                    if os.path.isfile(src_tex) and not os.path.isfile(dst_tex):
-                        shutil.copy2(src_tex, dst_tex)
-                    out_lines.append(f"{parts[0]} {os.path.basename(tex_rel)}\n")
-                    continue
+                    is_strip = strip_cache.get(src_tex)
+                    if is_strip is None:
+                        is_strip = _png_file_is_plastic_strip(src_tex)
+                        strip_cache[src_tex] = is_strip
+                    if is_strip:
+                        # Drop Roblox's 128x2048 white plastic strip so Kd tint is never overwritten
+                        continue
+                    if not same_dir:
+                        dst_tex = os.path.join(dst_dir, os.path.basename(tex_rel))
+                        if os.path.isfile(src_tex) and not os.path.isfile(dst_tex):
+                            shutil.copy2(src_tex, dst_tex)
+                        out_lines.append(f"{parts[0]} {os.path.basename(tex_rel)}\n")
+                        continue
 
             out_lines.append(raw_line)
 
@@ -987,7 +1076,12 @@ def _set_bsdf_input(bsdf: Any, name: str, value: Any) -> None:
             pass
 
 
-def _material_pbr_params(mat_name: str, reflectance: float, transparency: float) -> Dict[str, Any]:
+def _material_pbr_params(
+    mat_name: str,
+    reflectance: float,
+    transparency: float,
+    lin_rgb: Optional[Tuple[float, float, float]] = None,
+) -> Dict[str, Any]:
     m = (mat_name or "SmoothPlastic").strip()
     is_glass = m in ("Glass", "Ice") or transparency >= 0.15
     if m == "Neon":
@@ -996,16 +1090,28 @@ def _material_pbr_params(mat_name: str, reflectance: float, transparency: float)
         return {
             "metallic": 0.05,
             "roughness": 0.05 if m == "Glass" else 0.08,
-            "coat": 0.80,
+            "coat": 0.85,
             "transmission": 0.0,  # Smooth blended alpha avoids EEVEE dither speckles on vehicle windshields
             "emission_strength": 0.0,
             "ior": 1.50,
         }
     if m in ("Metal", "DiamondPlate", "Foil"):
+        # Dark metallic automotive paint (e.g. jet-black Metal car bodies) needs clearcoat sheen
+        # instead of pure 0.90 metallic (which renders dead flat black with F0 ~ 0.003 in EEVEE).
+        max_lin = max(lin_rgb) if lin_rgb is not None else 0.5
+        if m in ("Metal", "Foil") and max_lin < 0.05:
+            return {
+                "metallic": 0.35,
+                "roughness": 0.16,
+                "coat": 1.0,
+                "transmission": 0.0,
+                "emission_strength": 0.0,
+                "ior": 1.50,
+            }
         return {
             "metallic": 0.90,
             "roughness": 0.18 if m == "Foil" else (0.28 if m == "DiamondPlate" else 0.22),
-            "coat": 0.15,
+            "coat": 0.20,
             "transmission": 0.0,
             "emission_strength": 0.0,
             "ior": 1.50,
@@ -1019,10 +1125,10 @@ def _material_pbr_params(mat_name: str, reflectance: float, transparency: float)
     if m in ("Wood", "WoodPlanks"):
         return {"metallic": 0.0, "roughness": 0.55, "coat": 0.10, "transmission": 0.0, "emission_strength": 0.0, "ior": 1.48}
     if m == "SmoothPlastic":
-        coat = max(0.35, min(1.0, 0.35 + reflectance * 0.65))
+        coat = max(0.45, min(1.0, 0.45 + reflectance * 0.55))
         return {
             "metallic": 0.15 if reflectance > 0.1 else 0.08,
-            "roughness": max(0.12, 0.26 - reflectance * 0.14),
+            "roughness": max(0.12, 0.24 - reflectance * 0.12),
             "coat": coat,
             "transmission": 0.0,
             "emission_strength": 0.0,
@@ -1069,7 +1175,9 @@ def _get_or_create_clean_pbr_material(rec: Dict[str, Any], mat_cache: Dict[str, 
     else:
         alpha = max(0.05, 1.0 - trans) if trans < 0.99 else 0.0
 
-    params = _material_pbr_params(rbx_mat, refl, 0.15 if (trans >= 0.99 and not is_helper) else trans)
+    params = _material_pbr_params(
+        rbx_mat, refl, 0.15 if (trans >= 0.99 and not is_helper) else trans, lin_rgb=(lin_r, lin_g, lin_b)
+    )
     _set_bsdf_input(bsdf, "Base Color", (lin_r, lin_g, lin_b, 1.0))
     _set_bsdf_input(bsdf, "Metallic", params["metallic"])
     _set_bsdf_input(bsdf, "Roughness", params["roughness"])
@@ -1112,8 +1220,78 @@ def _material_uses_only_plastic_atlas(mat: Any) -> bool:
     return all(_is_roblox_plastic_atlas(n.image) for n in tex_nodes)
 
 
+def _inspect_image_stats(img: Any, cache: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """Classifies an imported Roblox Studio texture into plastic_strip / builtin_tint_tile / custom_texture
+    and measures real alpha + average RGB in ~1 ms via NumPy."""
+    default = {
+        "kind": "custom_texture",
+        "is_flat_white": False,
+        "has_alpha": False,
+        "mean_rgb": (0.5, 0.5, 0.5),
+        "std": 0.2,
+        "sat": 0.1,
+    }
+    if img is None:
+        return default
+    key = img.filepath or img.name
+    if key in cache:
+        return cache[key]
+
+    if _is_roblox_plastic_atlas(img):
+        res = {
+            "kind": "plastic_strip",
+            "is_flat_white": False,
+            "has_alpha": False,
+            "mean_rgb": (0.5, 0.5, 0.5),
+            "std": 0.05,
+            "sat": 0.0,
+        }
+        cache[key] = res
+        return res
+
+    res = dict(default)
+    try:
+        w, h = int(img.size[0]), int(img.size[1])
+        ch = int(img.channels)
+        if w > 0 and h > 0 and ch >= 3:
+            import numpy as np
+
+            px = np.empty(w * h * ch, dtype=np.float32)
+            img.pixels.foreach_get(px)
+            px = px.reshape((-1, ch))
+            rgb = px[:, :3]
+            mean_rgb = tuple(float(x) for x in rgb.mean(axis=0))
+            mean_luma = float(rgb.mean())
+            std_val = float(rgb.std())
+            sat_val = float((rgb.max(axis=1) - rgb.min(axis=1)).mean())
+            has_alpha = False
+            if ch >= 4:
+                alphas = px[:, 3]
+                # Require genuine transparent pixels (< 0.90) so a 1-pixel rounding dip doesn't make opaque parts glass
+                has_alpha = bool(alphas.min() < 0.90 and (alphas < 0.95).mean() >= 0.0005)
+
+            is_builtin_tint = (
+                mean_luma > (180.0 / 255.0)
+                and sat_val < (12.0 / 255.0)
+                and std_val < (22.0 / 255.0)
+            )
+            res = {
+                "kind": "builtin_tint_tile" if is_builtin_tint else "custom_texture",
+                "is_flat_white": is_builtin_tint and (std_val < (6.0 / 255.0)),
+                "has_alpha": has_alpha,
+                "mean_rgb": mean_rgb,
+                "std": std_val,
+                "sat": sat_val,
+            }
+    except Exception:
+        pass
+
+    cache[key] = res
+    return res
+
+
 def _image_has_real_alpha(img: Any, cache: Dict[str, bool]) -> bool:
-    """Fast check for whether an image actually contains transparent pixels (alpha < 0.98)."""
+    """Fast check for whether an image actually contains transparent pixels (alpha < 0.90)."""
     if img is None:
         return False
     key = img.filepath or img.name
@@ -1127,7 +1305,7 @@ def _image_has_real_alpha(img: Any, cache: Dict[str, bool]) -> bool:
             px = np.empty(img.size[0] * img.size[1] * 4, dtype=np.float32)
             img.pixels.foreach_get(px)
             alphas = px[3::4]
-            has_alpha = bool(alphas.min() < 0.98)
+            has_alpha = bool(alphas.min() < 0.90 and (alphas < 0.95).mean() >= 0.0005)
     except Exception:
         has_alpha = False
     cache[key] = has_alpha
@@ -1280,11 +1458,29 @@ def _get_or_create_hd_textured_material(
     return mat
 
 
+_LIGHT_NAME_RE = re.compile(
+    r"(light|led|neon|bulb|glow|strobe|flash|brake|headlight|taillight|ind|eye|sr\d|bl\d|rb\d|hl\d)",
+    re.IGNORECASE,
+)
+_WHEEL_NAME_RE = re.compile(r"(wheel|tire|tyre|rubber)", re.IGNORECASE)
+
+
 def _fix_imported_mtl_material(
     mat: Any,
     rec: Optional[Dict[str, Any]],
     alpha_cache: Optional[Dict[str, bool]] = None,
+    mtl_info: Optional[Dict[str, Any]] = None,
+    img_stats_cache: Optional[Dict[str, Dict[str, Any]]] = None,
+    part_hint: str = "",
 ) -> None:
+    """Upgrades any Studio MTL material (works identically with OR without a manifest!):
+    - Strips Roblox's 128x2048 / 256x4096 procedural plastic strips (both diffuse & bump)
+      and restores exact linear Kd colors that Blender's wm.obj_import discards.
+    - Detects near-white built-in Roblox material tiles (1024x1024 Metal, 512x512 Glass/Foil)
+      and tints/replaces them with exact linear Kd instead of turning black cars white!
+    - Preserves real custom textures (TextureID / Decal / SurfaceAppearance) untinted,
+      sets Non-Color on normals/spec, packs images into the .blend, and infers clean PBR
+      (clearcoat dark metal, chrome, smooth BLENDED glass, matte tires, glowing lightbars)."""
     if mat is None or not mat.use_nodes or mat.node_tree is None:
         return
     nt = mat.node_tree
@@ -1293,12 +1489,45 @@ def _fix_imported_mtl_material(
         return
 
     ac = alpha_cache if alpha_cache is not None else {}
-    rbx_mat = str(rec.get("material") or "SmoothPlastic") if rec else "SmoothPlastic"
-    trans = float(rec.get("transparency") or 0.0) if rec else 0.0
-    refl = float(rec.get("reflectance") or 0.0) if rec else 0.0
+    sc = img_stats_cache if img_stats_cache is not None else {}
 
-    # Fix normal map colorspace -> Non-Color (Studio OBJ imports *_nmap.png as sRGB!)
-    for node in nt.nodes:
+    # Resolve exact linear Kd color, opacity d, and Ks/Kd ratio from manifest OR .mtl
+    kd_rgb: Optional[Tuple[float, float, float]] = None
+    ks_rgb: Optional[Tuple[float, float, float]] = None
+    ke_rgb: Optional[Tuple[float, float, float]] = None
+    mtl_d = 1.0
+    if isinstance(mtl_info, dict):
+        kd_rgb = mtl_info.get("kd")
+        ks_rgb = mtl_info.get("ks")
+        ke_rgb = mtl_info.get("ke")
+        mtl_d = max(0.0, min(1.0, float(mtl_info.get("d", 1.0))))
+
+    if rec is not None:
+        rbx_mat = str(rec.get("material") or "SmoothPlastic")
+        trans = max(0.0, min(1.0, float(rec.get("transparency") or 0.0)))
+        refl = max(0.0, min(1.0, float(rec.get("reflectance") or 0.0)))
+        if kd_rgb is None and rec.get("color"):
+            c = rec["color"]
+            kd_rgb = (srgb_to_linear(c[0] / 255.0), srgb_to_linear(c[1] / 255.0), srgb_to_linear(c[2] / 255.0))
+    else:
+        rbx_mat = ""
+        trans = max(0.0, min(1.0, 1.0 - mtl_d))
+        refl = 0.0
+
+    bc_sock = bsdf.inputs.get("Base Color")
+    alpha_sock = bsdf.inputs.get("Alpha")
+    norm_sock = bsdf.inputs.get("Normal")
+    rough_sock = bsdf.inputs.get("Roughness")
+    spec_sock = bsdf.inputs.get("Specular IOR Level") or bsdf.inputs.get("Specular")
+
+    if kd_rgb is None and bc_sock is not None:
+        v = bc_sock.default_value
+        kd_rgb = (float(v[0]), float(v[1]), float(v[2]))
+    if kd_rgb is None:
+        kd_rgb = (0.37, 0.37, 0.38)
+
+    # Fix normal/spec colorspaces & remove any 128x2048 plastic bump/normal strips
+    for node in list(nt.nodes):
         if node.type == "TEX_IMAGE" and node.image is not None:
             iname = (node.image.name or "").lower()
             is_norm_link = any(
@@ -1307,52 +1536,176 @@ def _fix_imported_mtl_material(
                 for lk in out_s.links
             )
             if is_norm_link or "_nmap" in iname or "_spec" in iname:
-                try:
-                    node.image.colorspace_settings.name = "Non-Color"
-                except Exception:
-                    pass
+                if _is_roblox_plastic_atlas(node.image):
+                    # Remove 128x2048 plastic strip bump link cleanly
+                    for out_s in node.outputs:
+                        for lk in list(out_s.links):
+                            to_n = lk.to_node
+                            nt.links.remove(lk)
+                            if to_n.type in ("NORMAL_MAP", "BUMP"):
+                                for n_out in to_n.outputs:
+                                    for n_lk in list(n_out.links):
+                                        nt.links.remove(n_lk)
+                else:
+                    try:
+                        node.image.colorspace_settings.name = "Non-Color"
+                    except Exception:
+                        pass
+                    if is_norm_link:
+                        for out_s in node.outputs:
+                            for lk in out_s.links:
+                                if lk.to_node.type in ("NORMAL_MAP", "BUMP"):
+                                    s_in = lk.to_node.inputs.get("Strength")
+                                    if s_in is not None and s_in.default_value > 0.35:
+                                        s_in.default_value = 0.25
 
-    if rbx_mat != "Neon":
-        em_sock = bsdf.inputs.get("Emission Strength")
-        if em_sock is not None:
-            for lk in list(em_sock.links):
-                nt.links.remove(lk)
-            em_sock.default_value = 0.0
-        em_col = bsdf.inputs.get("Emission Color")
-        if em_col is not None and not em_col.is_linked:
-            em_col.default_value = (0.0, 0.0, 0.0, 1.0)
-    else:
-        _set_bsdf_input(bsdf, "Emission Strength", 3.0)
-
-    # Smart Alpha: ONLY unlink Alpha when the image is 100% opaque; KEEP Alpha linked for real RGBA cutouts/decals!
-    alpha_sock = bsdf.inputs.get("Alpha")
-    bc_sock = bsdf.inputs.get("Base Color")
+    # Inspect Base Color texture node (if any)
     base_tex_node = (
         bc_sock.links[0].from_node
         if (bc_sock is not None and bc_sock.is_linked and bc_sock.links[0].from_node.type == "TEX_IMAGE")
         else None
     )
+    tex_kind = "none"
+    tex_stats: Dict[str, Any] = {}
+    if base_tex_node is not None and base_tex_node.image is not None:
+        tex_stats = _inspect_image_stats(base_tex_node.image, sc)
+        tex_kind = tex_stats["kind"]
+
+    # Unlink broken Specular / Roughness image maps imported from *_spec.png on built-in tiles
+    if tex_kind in ("plastic_strip", "builtin_tint_tile"):
+        if spec_sock is not None and spec_sock.is_linked:
+            for lk in list(spec_sock.links):
+                nt.links.remove(lk)
+        if rough_sock is not None and rough_sock.is_linked:
+            for lk in list(rough_sock.links):
+                nt.links.remove(lk)
+
+    # Restore true Kd color for Roblox built-in strips & near-white built-in material tiles!
+    kept_custom_texture = False
+    if tex_kind == "plastic_strip":
+        if bc_sock is not None:
+            for lk in list(bc_sock.links):
+                nt.links.remove(lk)
+            bc_sock.default_value = (kd_rgb[0], kd_rgb[1], kd_rgb[2], 1.0)
+        if alpha_sock is not None:
+            for lk in list(alpha_sock.links):
+                nt.links.remove(lk)
+        base_tex_node = None
+    elif tex_kind == "builtin_tint_tile":
+        # Neutral near-white Roblox Metal (1024x1024) / Glass / Foil (512x512) tile:
+        # Blender's OBJ importer discarded Kd and showed pure white! Restore exact Kd tint!
+        if alpha_sock is not None:
+            for lk in list(alpha_sock.links):
+                nt.links.remove(lk)
+        if bc_sock is not None:
+            for lk in list(bc_sock.links):
+                nt.links.remove(lk)
+            if tex_stats.get("is_flat_white", True):
+                bc_sock.default_value = (kd_rgb[0], kd_rgb[1], kd_rgb[2], 1.0)
+            else:
+                mix = nt.nodes.new("ShaderNodeMix")
+                mix.data_type = "RGBA"
+                mix.blend_type = "MULTIPLY"
+                mix.clamp_factor = True
+                mix.location = (0, 200)
+                mix.inputs[0].default_value = 1.0
+                mix.inputs[7].default_value = (kd_rgb[0], kd_rgb[1], kd_rgb[2], 1.0)
+                nt.links.new(base_tex_node.outputs["Color"], mix.inputs[6])
+                nt.links.new(mix.outputs[2], bc_sock)
+        base_tex_node = None
+    elif tex_kind == "custom_texture":
+        kept_custom_texture = True
+    else:
+        if bc_sock is not None and not bc_sock.is_linked:
+            bc_sock.default_value = (kd_rgb[0], kd_rgb[1], kd_rgb[2], 1.0)
+
+    # Infer PBR material class from Ks/Kd + d + Ke + part/material name when manifest is absent
+    max_kd = max(kd_rgb)
+    max_ks = max(ks_rgb) if ks_rgb is not None else 0.0
+    ks_ratio = (max_ks / max_kd) if max_kd > 1e-5 else 0.0
+    has_ke = bool(ke_rgb is not None and max(ke_rgb) > 0.05)
+    hint_text = f"{mat.name} {part_hint}"
+
+    if not rbx_mat:
+        if trans >= 0.04:
+            rbx_mat = "Glass"
+        elif has_ke or (
+            tex_kind == "none"
+            and abs(ks_ratio - 0.0902) < 0.025
+            and max_kd > 0.18
+            and _LIGHT_NAME_RE.search(hint_text)
+        ):
+            rbx_mat = "Neon"
+        elif ks_ratio >= 0.55 and not kept_custom_texture:
+            rbx_mat = "Foil" if ks_ratio >= 0.90 else "Metal"
+        elif _WHEEL_NAME_RE.search(hint_text) and max_kd < 0.06 and not kept_custom_texture:
+            rbx_mat = "Rubber" if ks_ratio < 0.30 else "SmoothPlastic"
+        elif ks_ratio >= 0.25:
+            rbx_mat = "SmoothPlastic"
+        else:
+            rbx_mat = "Plastic"
+        refl = max(0.0, min(1.0, ks_ratio))
+
+    params = _material_pbr_params(rbx_mat, refl, trans, lin_rgb=kd_rgb)
+
+    # Clean Emission (zero Studio Ke 1 1 1 bug except on real Neon / glowing lightbars)
+    em_sock = bsdf.inputs.get("Emission Strength")
+    em_col = bsdf.inputs.get("Emission Color")
+    if rbx_mat == "Neon":
+        if em_col is not None and not em_col.is_linked:
+            em_col.default_value = (kd_rgb[0], kd_rgb[1], kd_rgb[2], 1.0)
+        _set_bsdf_input(bsdf, "Emission Strength", params["emission_strength"])
+    else:
+        if em_sock is not None:
+            for lk in list(em_sock.links):
+                nt.links.remove(lk)
+            em_sock.default_value = 0.0
+        if em_col is not None and not em_col.is_linked:
+            em_col.default_value = (0.0, 0.0, 0.0, 1.0)
+
+    # Smart Alpha: real RGBA cutouts stay linked; translucent glass uses smooth BLENDED alpha; opaque stays 1.0
+    eff_alpha = max(0.05, 1.0 - trans) if (0.02 < trans < 0.99) else (0.0 if trans >= 0.99 else 1.0)
     if alpha_sock is not None:
-        if base_tex_node is not None and _image_has_real_alpha(base_tex_node.image, ac):
-            # Ensure real PNG alpha channel is wired properly
+        if kept_custom_texture and base_tex_node is not None and tex_stats.get("has_alpha", False):
             if not alpha_sock.is_linked:
                 nt.links.new(base_tex_node.outputs["Alpha"], alpha_sock)
-        elif trans <= 0.02 and rbx_mat not in ("Glass", "Ice"):
-            if alpha_sock.is_linked and alpha_sock.links[0].from_node.type == "TEX_IMAGE":
-                for lk in list(alpha_sock.links):
-                    nt.links.remove(lk)
-            alpha_sock.default_value = 1.0
+        else:
+            for lk in list(alpha_sock.links):
+                nt.links.remove(lk)
+            alpha_sock.default_value = eff_alpha
 
-    if rec is not None:
-        params = _material_pbr_params(rbx_mat, refl, trans)
-        if not (bsdf.inputs.get("Roughness") and bsdf.inputs["Roughness"].is_linked):
-            _set_bsdf_input(bsdf, "Roughness", params["roughness"])
-        if not (bsdf.inputs.get("Metallic") and bsdf.inputs["Metallic"].is_linked):
-            _set_bsdf_input(bsdf, "Metallic", params["metallic"])
-        _set_bsdf_input(bsdf, "Coat Weight", params["coat"])
-        if trans > 0.02 and trans < 0.99 and not (alpha_sock and alpha_sock.is_linked):
-            _set_bsdf_input(bsdf, "Alpha", max(0.05, 1.0 - trans))
-            _set_bsdf_input(bsdf, "Transmission Weight", params["transmission"])
+    # Apply clean PBR roughness / metallic / clearcoat (never clobbering linked roughness/metallic maps)
+    if not (rough_sock is not None and rough_sock.is_linked):
+        _set_bsdf_input(bsdf, "Roughness", params["roughness"])
+    metal_sock = bsdf.inputs.get("Metallic")
+    if not (metal_sock is not None and metal_sock.is_linked):
+        _set_bsdf_input(bsdf, "Metallic", params["metallic"])
+    _set_bsdf_input(bsdf, "IOR", params["ior"])
+    _set_bsdf_input(bsdf, "Coat Weight", params["coat"])
+    _set_bsdf_input(bsdf, "Coat Roughness", 0.06)
+    _set_bsdf_input(bsdf, "Transmission Weight", params["transmission"])
+
+    # Sync Solid-view viewport color & EEVEE blended transparency
+    if kept_custom_texture and tex_stats.get("mean_rgb"):
+        mr, mg, mb = tex_stats["mean_rgb"]
+        mat.diffuse_color = (srgb_to_linear(mr), srgb_to_linear(mg), srgb_to_linear(mb), eff_alpha)
+    else:
+        mat.diffuse_color = (kd_rgb[0], kd_rgb[1], kd_rgb[2], eff_alpha)
+    mat.roughness = params["roughness"]
+    mat.metallic = params["metallic"]
+    if alpha_sock is not None and (alpha_sock.is_linked or eff_alpha < 0.99):
+        if hasattr(mat, "surface_render_method"):
+            mat.surface_render_method = "BLENDED"
+
+    # Pack all actively linked images so the .blend is 100% self-contained
+    for node in nt.nodes:
+        if node.type == "TEX_IMAGE" and node.image is not None:
+            if any(out_s.is_linked for out_s in node.outputs):
+                try:
+                    if not node.image.packed_file:
+                        node.image.pack()
+                except Exception:
+                    pass
 
 
 def _weld_and_clean_shading(
@@ -1656,11 +2009,14 @@ def import_roblox_export_into_scene(
     mat_cache: Dict[str, Any] = {}
     img_cache: Dict[Tuple[str, str], Any] = {}
     alpha_cache: Dict[str, bool] = {}
+    img_stats_cache: Dict[str, Dict[str, Any]] = {}
+    fixed_mtl_ptrs: Set[int] = set()
 
     # Download crisp 700px official Roblox CDN PNGs for all TextureID / visible Decal / SurfaceAppearance assets
     tex_out_dir = os.path.dirname(os.path.abspath(save_blend_path or obj_path))
     hd_tex_map = fetch_highres_roblox_textures(manifest, tex_out_dir) if manifest else {}
-    zero_alpha_mtls = parse_mtl_zero_alpha_materials(obj_path)
+    mtl_materials = parse_mtl_materials(obj_path)
+    zero_alpha_mtls = {name for name, info in mtl_materials.items() if float(info.get("d", 1.0)) <= 0.001}
 
     # Pre-create exact original Explorer Model/Folder Collections in order (even empty ones!)
     for orig_col_path in (manifest or {}).get("collections") or []:
@@ -1690,7 +2046,9 @@ def import_roblox_export_into_scene(
             suffix = base_raw[len(tok_low) :]
             if suffix.isdigit() and int(suffix) >= 2:
                 is_secondary_group = True
-        if orig_mat_name in zero_alpha_mtls and is_secondary_group:
+        elif rec is None and re.search(r"[a-z][2-9]$", base_raw, re.IGNORECASE):
+            is_secondary_group = True
+        if orig_mat_name in zero_alpha_mtls and (is_secondary_group or rec is None):
             visible_decals = [d for d in ((rec or {}).get("decals") or []) if float(d.get("transparency") or 0.0) < 0.99]
             if not visible_decals:
                 m_data = obj.data
@@ -1751,8 +2109,25 @@ def import_roblox_export_into_scene(
             for poly in obj.data.polygons:
                 poly.material_index = 0
         else:
+            part_hint = "/".join(col_path + [part_name])
             for slot in obj.material_slots:
-                _fix_imported_mtl_material(slot.material, rec, alpha_cache=alpha_cache)
+                smat = slot.material
+                if smat is None:
+                    continue
+                ptr = smat.as_pointer()
+                if ptr in fixed_mtl_ptrs:
+                    continue
+                fixed_mtl_ptrs.add(ptr)
+                base_mname = re.sub(r"\.\d{3}$", "", smat.name)
+                minfo = mtl_materials.get(base_mname) or mtl_materials.get(smat.name)
+                _fix_imported_mtl_material(
+                    smat,
+                    rec,
+                    alpha_cache=alpha_cache,
+                    mtl_info=minfo,
+                    img_stats_cache=img_stats_cache,
+                    part_hint=part_hint,
+                )
 
         if rec is not None:
             obj["rbx_class"] = str(rec.get("className") or "BasePart")
